@@ -70,6 +70,13 @@ jobs:
           npm ci
           npm test
 
+      # Os guards de arquitetura (state-concurrency) IMPORTAM o backend Python
+      # (app.services.database -> dbengine -> store -> fastapi). Sem as deps o
+      # import falha e o guard abortaria o job por motivo errado (não por regra
+      # quebrada). fastapi+uvicorn é o par que o servidor precisa.
+      - name: Install Python dependencies for guards
+        run: python -m pip install --quiet fastapi "uvicorn[standard]"
+
       # REGRA INVIOLÁVEL (AGENTS.md): keep-alive, absorção de sinais no Windows,
       # guarda anti-EPIPE e isolamento de processos. Se qualquer proteção for
       # removida, o job ABORTA e o npm NÃO é publicado.

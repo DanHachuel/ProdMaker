@@ -13,6 +13,12 @@ Todas as versões seguem a etiqueta visual `MAJOR.MINOR.PATCH` com patch de dois
   (anti database-is-locked)`** (`python3 tests/test_state_concurrency.py`) antes
   do `Publish to npm` — se qualquer uma das 4 camadas quebrar, o job ABORTA e o
   npm NÃO é publicado (equivalente aos outros dois guards).
+- **Correção de pipeline (a 0.1.64 teve o primeiro publish ABORTADO pelo próprio
+  guard — o comportamento esperado da trava):** os guards de concorrência
+  IMPORTAM o backend (`app.services.database -> dbengine -> store -> fastapi`) e
+  o CI não instalava dependências Python, então o import falhava por motivo
+  errado. Novo step **`Install Python dependencies for guards`**
+  (`pip install fastapi "uvicorn[standard]"`) antes dos guards.
 - Escopo do código: idêntico ao da 0.1.63 (PRAGMAs WAL/busy_timeout/
   synchronous/foreign_keys, `write_db` com BEGIN IMMEDIATE, `with_db_retry` com
   backoff e I/O externo fora da transação) — só o bump de versão.
