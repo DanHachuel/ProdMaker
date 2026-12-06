@@ -3,6 +3,23 @@
 Todas as versões seguem a etiqueta visual `MAJOR.MINOR.PATCH` com patch de dois dígitos
 (o registry NPM normaliza `0.1.00` → `0.1.0`).
 
+## 0.1.64 — 2026-12-06
+
+- **BLINDAGEM NO CI — o guard das 4 camadas anti "database is locked" agora
+  roda no pipeline.** A `0.1.63` implementou as 4 camadas
+  (`tests/test_state_concurrency.py`), mas o workflow `Publish npm package` só
+  rodava os guards do launcher e do runtime — a trava não protegia a publicação.
+- `.github/workflows/publish-npm.yml`: novo step **`State concurrency guard
+  (anti database-is-locked)`** (`python3 tests/test_state_concurrency.py`) antes
+  do `Publish to npm` — se qualquer uma das 4 camadas quebrar, o job ABORTA e o
+  npm NÃO é publicado (equivalente aos outros dois guards).
+- Escopo do código: idêntico ao da 0.1.63 (PRAGMAs WAL/busy_timeout/
+  synchronous/foreign_keys, `write_db` com BEGIN IMMEDIATE, `with_db_retry` com
+  backoff e I/O externo fora da transação) — só o bump de versão.
+- Testes: 27/27 (launcher) + 5/5 (runtime) + 9/9 (concorrência, agora também no
+  CI antes do publish).
+- Bump: `0.1.64` (`package.json`, `scripts/cli.mjs`, `app/main.py` + canonical).
+
 ## 0.1.63 — 2026-12-05
 
 - **HOTFIX CRÍTICO — fim do `sqlite3.OperationalError: database is locked`**

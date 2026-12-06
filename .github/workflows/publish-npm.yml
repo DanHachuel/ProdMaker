@@ -82,6 +82,13 @@ jobs:
       - name: Runtime architecture guard (anti-EBUSY)
         run: python3 tests/test_runtime_architecture.py
 
+      # REGRA INVIOLAVEL (state-concurrency-guard): as 4 camadas contra o
+      # "database is locked" (PRAGMAs WAL/busy_timeout, BEGIN IMMEDIATE nas
+      # escritas, retry com backoff, I/O externo fora da transacao). Se qualquer
+      # uma quebrar, o job ABORTA e o npm NAO e publicado.
+      - name: State concurrency guard (anti database-is-locked)
+        run: python3 tests/test_state_concurrency.py
+
       - name: Publish to npm
         if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
