@@ -145,6 +145,43 @@ def _sqlite_path():
     return STATE / "prodmaker.db"
 
 
+# ---------------------------------------------------------------------------
+# PRAGMAs de concorrência do SQLite (hotfix 0.1.63 — "database is locked").
+#
+# O modo padrão (rollback journal) faz um ESCRITOR bloquear TODOS os leitores e
+# falha na hora (busy_timeout 0 do DDL). Em um SaaS com requisições concorrentes
+# (dashboard + gravações de páginas/produtos), isso é inaceitável.
+#   - journal_mode=WAL  : leitores NÃO bloqueiam escritor e vice-versa;
+#   - busy_timeout      : espera antes de falhar (em vez de falhar imediato);
+#   - synchronous=NORMAL: seguro em WAL, muito menos fsync;
+#   - foreign_keys=ON   : integridade referencial (o SQLite é OFF por padrão).
+# O job do CI (tests/test_state_concurrency.py) trava essas 4 camadas.
+# ---------------------------------------------------------------------------
+SQLITE_BUSY_TIMEOUT_MS = 5000
+
+
+def aplicar_pragmas_sqlite(conn) -> None:
+    """Aplica os PRAGMAs de concorrência em uma conexão SQLite (idempotente).
+
+    Falhas são absorvidas: um PRAGMA (ex.: WAL em arquivo em memória) nunca
+    pode impedir a conexão de servir — o retry/`write_db` são a outra rede."""
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA busy_timeout=%d" % SQLITE_BUSY_TIMEOUT_MS)
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA foreign_keys=ON")
+    except sqlite3.Error:
+        pass
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except sqlite3.Error:
+                pass
+
+
 def connect():
     """Conexão do engine ativo (sqlite padrão; postgres quando DATABASE_URL definido)."""
     if is_postgres():
@@ -163,8 +200,11 @@ def connect():
                 "Confira a connection string do Supabase ou desdefina DATABASE_URL para voltar ao SQLite local."
             ) from exc
         return _PgConn(connection)
-    conn = sqlite3.connect(_sqlite_path())
+    # timeout explícito (busy_timeout) + PRAGMAs de concorrência (WAL): a dupla
+    # que acabou com o "database is locked" em leitura (dashboard) sob escrita.
+    conn = sqlite3.connect(_sqlite_path(), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
     conn.row_factory = sqlite3.Row
+    aplicar_pragmas_sqlite(conn)
     return conn
 
 

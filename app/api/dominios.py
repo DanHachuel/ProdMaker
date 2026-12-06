@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..deps import get_current_user
-from ..services.database import get_db, now_str, row_to_dict
+from ..services.database import get_db, write_db, with_db_retry, now_str, row_to_dict
 from ..services.dominios import verificar_dominio
 from ..services.llm import LLMError
 
@@ -26,12 +26,13 @@ def list_dominios(user=Depends(get_current_user)):
     return [row_to_dict(row) for row in rows]
 
 
+@with_db_retry()
 @router.post("")
 def create_dominio(body: DominioBody, user=Depends(get_current_user)):
     nome = (body.nome or "").strip().lower().rstrip(".")
     if "." not in nome:
         raise HTTPException(status_code=400, detail="Informe um domínio válido (ex.: meusite.com).")
-    with get_db() as conn:
+    with write_db() as conn:
         existing = conn.execute("SELECT id FROM dominios WHERE nome = ? AND user_id = ?", (nome, user["user_id"])).fetchone()
         if existing:
             raise HTTPException(status_code=400, detail="Este domínio já está cadastrado.")
@@ -44,6 +45,7 @@ def create_dominio(body: DominioBody, user=Depends(get_current_user)):
     return row_to_dict(row)
 
 
+@with_db_retry()
 @router.post("/{dominio_id}/verificar")
 def verificar(dominio_id: int, user=Depends(get_current_user)):
     record = _get_or_404(dominio_id, user["user_id"])
@@ -51,7 +53,7 @@ def verificar(dominio_id: int, user=Depends(get_current_user)):
         resultado = verificar_dominio(record["nome"])
     except LLMError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute(
             "UPDATE dominios SET status = ?, ns_data = ?, a_data = ?, cf_zone_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
             (
@@ -70,18 +72,20 @@ def verificar(dominio_id: int, user=Depends(get_current_user)):
     return record
 
 
+@with_db_retry()
 @router.put("/{dominio_id}/tags")
 def update_tags(dominio_id: int, body: TagsBody, user=Depends(get_current_user)):
     _get_or_404(dominio_id, user["user_id"])
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute("UPDATE dominios SET tags = ?, updated_at = ? WHERE id = ? AND user_id = ?", (body.tags, now_str(), dominio_id, user["user_id"]))
     return _get_or_404(dominio_id, user["user_id"])
 
 
+@with_db_retry()
 @router.delete("/{dominio_id}")
 def delete_dominio(dominio_id: int, user=Depends(get_current_user)):
     _get_or_404(dominio_id, user["user_id"])
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute("DELETE FROM dominios WHERE id = ? AND user_id = ?", (dominio_id, user["user_id"],))
     return {"ok": True}
 

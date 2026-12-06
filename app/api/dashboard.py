@@ -1,11 +1,12 @@
 """Dashboard — agregação de dados reais de todos os módulos."""
 from fastapi import APIRouter
 
-from ..services.database import get_db
+from ..services.database import get_db, with_db_retry
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
 
+@with_db_retry()
 @router.get("")
 def dashboard():
     with get_db() as conn:

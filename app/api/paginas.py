@@ -3,7 +3,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..deps import get_current_user
-from ..services.database import get_db, now_str, row_to_dict
+from ..services.database import get_db, now_str, row_to_dict, write_db, with_db_retry
 from ..services.llm import LLMError
 from ..services.pages import gerar_pagina, salvar_html
 from ..services.publish import publicar_pagina, slugify
@@ -36,12 +36,13 @@ def _get_produto(produto_id: int | None):
     return row_to_dict(row) if row else None
 
 
+@with_db_retry()
 @router.post("")
 def create_pagina(body: PaginaBody, user=Depends(get_current_user)):
     if not body.titulo.strip():
         raise HTTPException(status_code=400, detail="Informe o título da página.")
     timestamp = now_str()
-    with get_db() as conn:
+    with write_db() as conn:
         cursor = conn.execute(
             "INSERT INTO paginas (user_id, titulo, tipo, produto_id, idioma, html_path, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 'rascunho', ?, ?)",
             (user["user_id"], body.titulo.strip(), body.tipo, body.produto_id, body.idioma, timestamp, timestamp),
@@ -59,7 +60,7 @@ def create_pagina(body: PaginaBody, user=Depends(get_current_user)):
             provider = result["provider"]
         salvar_html(page_id, html)
         rel_path = f"pages/{page_id}/index.html"
-        with get_db() as conn:
+        with write_db() as conn:
             conn.execute("UPDATE paginas SET html_path = ?, updated_at = ? WHERE id = ? AND user_id = ?", (rel_path, now_str(), page_id, user["user_id"]))
             row = conn.execute("SELECT * FROM paginas WHERE id = ? AND user_id = ?", (page_id, user["user_id"])).fetchone()
         record = row_to_dict(row)
@@ -67,7 +68,7 @@ def create_pagina(body: PaginaBody, user=Depends(get_current_user)):
         record["provider"] = provider
         return record
     except (LLMError, RuntimeError) as exc:
-        with get_db() as conn:
+        with write_db() as conn:
             conn.execute("DELETE FROM paginas WHERE id = ?", (page_id,))
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -93,6 +94,7 @@ def get_html(page_id: int):
     return {"html": path.read_text(encoding="utf-8")}
 
 
+@with_db_retry()
 @router.put("/{page_id}/html")
 def update_html(page_id: int, payload: dict):
     _get_or_404(page_id)
@@ -100,7 +102,7 @@ def update_html(page_id: int, payload: dict):
     if not html or not html.strip():
         raise HTTPException(status_code=400, detail="HTML vazio.")
     salvar_html(page_id, html)
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute("UPDATE paginas SET updated_at = ? WHERE id = ?", (now_str(), page_id))
     return {"ok": True}
 
@@ -135,6 +137,7 @@ def _product_slug(page: dict) -> str:
     return slugify(page["titulo"])
 
 
+@with_db_retry()
 @router.post("/{page_id}/publicar")
 def publicar(page_id: int, body: PublicarBody):
     record = _get_or_404(page_id)
@@ -152,7 +155,7 @@ def publicar(page_id: int, body: PublicarBody):
         result = publicar_pagina(record["titulo"], path.read_text(encoding="utf-8"), dominio["nome"], slug)
     except LLMError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute(
             "UPDATE paginas SET status = 'publicada', published_url = ?, dominio_id = ?, updated_at = ? WHERE id = ?",
             (result["pages_url"], dominio["id"], now_str(), page_id),
@@ -170,6 +173,7 @@ def publicar(page_id: int, body: PublicarBody):
     return updated
 
 
+@with_db_retry()
 @router.delete("/{page_id}")
 def delete_pagina(page_id: int):
     record = _get_or_404(page_id)
@@ -179,7 +183,7 @@ def delete_pagina(page_id: int):
             for item in folder.iterdir():
                 item.unlink()
             folder.rmdir()
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute("DELETE FROM paginas WHERE id = ?", (page_id,))
     return {"ok": True}
 

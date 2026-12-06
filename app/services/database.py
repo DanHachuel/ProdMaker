@@ -3,8 +3,11 @@
 Esquema unico para os dois engines. Todas as tabelas carregam `user_id` (preparacao
 multi-tenant — hoje vazio). `ensure_db()` cria o que falta e aplica ALTERs de migracao.
 """
+import logging
 import sqlite3
 import time
+from contextlib import contextmanager
+from functools import wraps
 
 from .dbengine import (
     DEV_USER_ID,
@@ -285,6 +288,82 @@ def get_db():
     from .dbengine import connect
 
     return connect()
+
+
+# ---------------------------------------------------------------------------
+# CAMADA 2 — escrita com BEGIN IMMEDIATE (hotfix 0.1.63)
+#
+# No modo DEFERRED (padrão do sqlite3) a transação só começa no primeiro
+# comando: se a rota LÊ e depois ESCREVE, o SQLite precisa PROMOVER o lock de
+# leitura para escrita — e se outra conexão escreveu nesse intervalo, a promoção
+# falha com "database is locked" (busy_timeout NÃO ajuda nesse caso).
+# BEGIN IMMEDIATE pega o lock de escrita desde o início: a promoção não existe.
+# isolation_level=None (autocommit do driver) é obrigatório para controlar a
+# transação manualmente.
+# ---------------------------------------------------------------------------
+@contextmanager
+def write_db():
+    """Conexão de ESCRITA: BEGIN IMMEDIATE + COMMIT/ROLLBACK explícitos."""
+    from .dbengine import connect
+
+    conn = connect()
+    anterior = conn.isolation_level
+    conn.isolation_level = None  # controle manual da transação
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        try:
+            conn.isolation_level = anterior
+        except sqlite3.Error:
+            pass
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# CAMADA 3 — retry com backoff exponencial (hotfix 0.1.63)
+#
+# Mesmo com WAL + BEGIN IMMEDIATE, em concorrência alta um lock pode passar do
+# busy_timeout (commit lento). Sem retry a rota devolve 500; com retry o
+# usuário não vê o erro. Só lock/busy são tentados — qualquer outro
+# OperationalError propaga na hora (não é concorrência).
+# ---------------------------------------------------------------------------
+def with_db_retry(max_retries: int = 5, base_delay: float = 0.1):
+    """Decorator: reexecuta a função em "database is locked"/"database is busy"."""
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            ultimo = None
+            for tentativa in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    ultimo = exc
+                    mensagem = str(exc).lower()
+                    if "locked" not in mensagem and "busy" not in mensagem:
+                        raise  # não é contenção: propaga o erro real
+                    espera = base_delay * (2**tentativa)  # 0.1, 0.2, 0.4, 0.8, 1.6s
+                    logging.getLogger("app").warning(
+                        "DB locked/busy — nova tentativa em %.1fs (%d/%d)",
+                        espera,
+                        tentativa + 1,
+                        max_retries,
+                    )
+                    time.sleep(espera)
+            raise ultimo
+
+        return wrapper
+
+    return decorator
 
 
 def _create_tables(conn) -> list[str]:

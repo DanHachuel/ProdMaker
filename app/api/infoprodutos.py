@@ -5,7 +5,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..deps import get_current_user
-from ..services.database import get_db, now_str, row_to_dict
+from ..services.database import get_db, write_db, with_db_retry, now_str, row_to_dict
 from ..services.llm import LLMError, generate
 from ..services.pdf import markdown_para_pdf
 from ..services.store import STORAGE
@@ -40,12 +40,13 @@ def _build_prompt(body: InfoprodutoBody) -> str:
     )
 
 
+@with_db_retry()
 @router.post("")
 def create_infoproduto(body: InfoprodutoBody):
     if not body.titulo.strip():
         raise HTTPException(status_code=400, detail="Informe o título do infoproduto.")
     timestamp = now_str()
-    with get_db() as conn:
+    with write_db() as conn:
         cursor = conn.execute(
             "INSERT INTO infoprodutos (titulo, formato, nicho, modo, provider, created_at) VALUES (?, ?, ?, ?, '', ?)",
             (body.titulo.strip(), body.formato, body.nicho.strip(), body.modo, timestamp),
@@ -83,7 +84,7 @@ def create_infoproduto(body: InfoprodutoBody):
 
         rel_pdf = pdf_path.relative_to(STORAGE).as_posix()
         rel_md = md_path.relative_to(STORAGE).as_posix() if md_path else ""
-        with get_db() as conn:
+        with write_db() as conn:
             conn.execute(
                 "UPDATE infoprodutos SET provider = ?, pdf_path = ?, md_path = ? WHERE id = ?",
                 (provider, rel_pdf, rel_md, record_id),
@@ -100,7 +101,7 @@ def create_infoproduto(body: InfoprodutoBody):
         )
         return record
     except (LLMError, gamma_service.GammaError, RuntimeError) as exc:
-        with get_db() as conn:
+        with write_db() as conn:
             conn.execute("DELETE FROM infoprodutos WHERE id = ?", (record_id,))
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -130,6 +131,7 @@ def infoproduto_markdown(infoproduto_id: int):
     return {"markdown": md_path.read_text(encoding="utf-8")}
 
 
+@with_db_retry()
 @router.delete("/{infoproduto_id}")
 def delete_infoproduto(infoproduto_id: int):
     row = _get_or_404(infoproduto_id)
@@ -138,7 +140,7 @@ def delete_infoproduto(infoproduto_id: int):
             path = STORAGE / rel
             if path.exists():
                 path.unlink(missing_ok=True)
-    with get_db() as conn:
+    with write_db() as conn:
         conn.execute("DELETE FROM infoprodutos WHERE id = ?", (infoproduto_id,))
     return {"ok": True}
 

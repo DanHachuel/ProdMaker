@@ -3,6 +3,43 @@
 Todas as versões seguem a etiqueta visual `MAJOR.MINOR.PATCH` com patch de dois dígitos
 (o registry NPM normaliza `0.1.00` → `0.1.0`).
 
+## 0.1.63 — 2026-12-05
+
+- **HOTFIX CRÍTICO — fim do `sqlite3.OperationalError: database is locked`**
+  (registrado em `app/api/dashboard.py:35` sob escrita concorrente). O SQLite
+  rodava no modo padrão (`rollback-journal`), onde um escritor bloqueia todos os
+  leitores, e sem `busy_timeout` — em um SaaS com requisições concorrentes, a
+  leitura falhava na hora.
+- **4 camadas de defesa, todas travadas por teste (`tests/test_state_concurrency.py`,
+  9 verificações — antes era só um placeholder):**
+  1. **PRAGMAs por conexão** (`dbengine.aplicar_pragmas_sqlite`, chamada pelo
+     `connect()`): `journal_mode=WAL` (leitores não bloqueiam escritor e
+     vice-versa), `busy_timeout=5000` (espera antes de falhar),
+     `synchronous=NORMAL` (seguro em WAL, muito menos fsync) e `foreign_keys=ON`
+     (o SQLite é OFF por padrão). Teste FUNCIONAL cria o banco e pergunta os
+     PRAGMAs (não é checagem de texto).
+  2. **`write_db()` com `BEGIN IMMEDIATE`** (`app/services/database.py`): toda
+     rota que INSERT/UPDATE/DELETE agora usa `with write_db() as conn:` —
+     `isolation_level=None` + BEGIN/COMMIT/ROLLBACK explícitos. Evita a promoção
+     leitura→escrita, que falha com "locked" e para a qual o busy_timeout NÃO
+     ajuda. Aplicado em `paginas.py`, `dominios.py` e `infoprodutos.py`.
+  3. **`with_db_retry()`** (backoff 0.1→1.6s, 5 tentativas): decorator nas rotas
+     de escrita e na leitura crítica do `dashboard` (onde o erro apareceu). Só
+     "locked"/"busy" são reintentados — qualquer outro `OperationalError`
+     propaga na hora (testado).
+  4. **I/O externo FORA da transação**: já era o padrão do código
+     (`publicar_pagina`/`gerar_pagina`/`clonar_url`/`notify_event` rodam fora do
+     `with`) — agora fica TRAVADO por um teste estrutural que falha se qualquer
+     chamada de I/O entrar dentro de um bloco `with`.
+- **`.agents/skills/state-concurrency-guard/SKILL.md`** reescita com as 4
+  camadas obrigatórias e a proibição de I/O dentro de transação.
+- Validado ponta a ponta: PRAGMAs conferidos no banco real (`journal_mode=wal`,
+  `busy_timeout=5000`, `foreign_keys=1`); `write_db` grava e commita; retry
+  recupera de lock e propaga erro real; app no ar com `/api/health`,
+  `/api/version`, `/api/dashboard` (a rota que estourava) e `/api/paginas` em
+  **200**. Testes: 27/27 (launcher) + 5/5 (runtime) + 9/9 (concorrência).
+- Bump: `0.1.63` (`package.json`, `scripts/cli.mjs`, `app/main.py` + canonical).
+
 ## 0.1.62 — 2026-12-05
 
 - **FIM DO MODELO DAEMON + Ctrl+C OBRIGATÓRIO (regra do dono do produto).**
