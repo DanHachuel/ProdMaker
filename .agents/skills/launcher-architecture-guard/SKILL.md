@@ -1,9 +1,10 @@
 # Skill: Launcher Architecture Guard (Windows/MobaXterm)
 
-**Propósito:** impedir o encerramento silencioso do app, janelas de CMD e
-processos órfãos no Windows/MobaXterm. Esta skill existe porque cada um desses
-bugs já derrubou o ProdMaker em produção e foi corrigido com suor — as
-correções abaixo são **arquiteturais**, não cosméticas.
+**Propósito:** garantir o comportamento de terminal-servidor que o dono do
+produto definiu: **o terminal FICA TRAVADO e o Ctrl+C (ou fechar a janela)
+encerra Node E Python juntos, de forma limpa**. Esta skill existe porque cada
+desvio desse modelo já derrubou o ProdMaker em produção — as regras abaixo são
+**arquiteturais**, não cosméticas.
 
 **Leia antes de:** qualquer alteração em `scripts/cli.mjs`, `app/main.py`
 (spawn/sinais/telemetria), no workflow de publish ou em qualquer coisa que
@@ -11,76 +12,63 @@ suba processo filho.
 
 ---
 
-## A Tríade do Launcher
+## 🚫 PROIBIÇÃO EXPRESSA — MODELO DAEMON (hotfix 0.1.62)
 
-1. **O Node.js DEVE ter um `http.createServer().listen()` ativo** (o servidor
-   de UI). Esse socket real é um handle do Event Loop que o SO mantém sozinho.
-   **Nunca** dependa de `setInterval`, `Promise` infinita ou `readline` como
-   única trava: os três falharam no PTY do MobaXterm (o terminal desanexa/mata
-   o Node mesmo com o loop "vivo"). Além do listen, existe o **`setInterval`
-   global inquebrável** no topo do `cli.mjs` (sem `.unref()`) — os dois juntos
-   são a rede de segurança.
+> **É TERMINANTEMENTE PROIBIDO o uso de `detached: true` ou `child.unref()` no
+> spawn do Python.**
 
-2. **O daemon Python DEVE usar o binário BASE (`python.exe` + `PYTHONPATH` do
-   venv)**, NUNCA o `venv/Scripts/python.exe` diretamente. O executável do venv
-   é um **redirecionador**: o processo neto nasce sem as flags de ocultação e o
-   Windows aloca um console novo — a janela preta de CMD. A base é lida do
-   `venv/pyven.cfg` (`pythonBaseBin`).
+O modelo daemon (Python sobrevivendo ao terminal) foi testado em produção e
+**causou regressão gravíssima**: o terminal voltava sozinho ao `PS C:\...>` e o
+Ctrl+C não encerrava o app. O ProdMaker é um SaaS de terminal, não um serviço
+de sistema. **O daemon não deve ser usado.** Qualquer `run`/patch que reintroduza
+essas flags quebra o contrato com o usuário e o teste de CI falha.
 
-3. **O `spawn` do Python DEVE usar:** `detached: true` (grupo próprio — imune
-   ao `CTRL_C_EVENT` do console), `windowsHide: true` (CREATE_NO_WINDOW),
-   `creationFlags: CREATE_NEW_PROCESS_GROUP (0x00000200)` e
-   `stdio: ["ignore", logFd, logFd]` (logs direto em `storage/logs/app.log`).
-   E `child.unref()` — launcher e daemon têm vidas separadas.
+## ✅ OBRIGATÓRIO — Morte casada
 
-## Sinais
+1. **O Python é FILHO DIRETO do Node** (`nodeSpawn` com `cwd` no `.runtime`,
+   `windowsHide: true`, `stdio: ['ignore', logFd, logFd]` em
+   `storage/logs/app.log`, `creationFlags: CREATE_NEW_PROCESS_GROUP` — **sem
+   `detached` e sem `unref`**). Se o Node morre, o Python morre junto
+   (`process.on('exit')` → taskkill na árvore). Se o Python morre, o launcher
+   imprime `[ERRO FATAL] O servidor Python morreu.` + últimas linhas do log e
+   encerra junto — **nada morre em silêncio**.
+2. **O terminal DEVE ser travado com `readline`**
+   (`readline.createInterface({ input: process.stdin, output: process.stdout })`)
+   **E** pela ÂNCORA global (`setInterval` sem `.unref()` + `stdin.resume()`).
+   Os dois holds juntos são o que segura o PTY do MobaXterm.
+3. **O Ctrl+C DEVE encerrar limpo**: `process.on('SIGINT')` (e `rl.on('SIGINT')`,
+   porque o readline pode interceptar antes) executam `encerrarSessao` →
+   `taskkill /PID /F /T` no filho + lock limpo + `process.exit(0)`.
+   **O handler de SIGINT TEM de estar mapeado para o encerramento.**
+4. **Fechar a janela** (close do readline com `stdin.isTTY`) encerra os dois
+   juntos. Em stdin NÃO-tty (pipe/redirecionamento/CI) o EOF precoce **não**
+   derruba nada — senão um pipe qualquer fecharia o app sozinho.
 
-`SIGINT`, `SIGHUP` e `SIGTERM` devem ser **absorvidos** (apenas registrar) em
-todas as plataformas. O MobaXterm envia sinais **espúrios** quando a janela
-perde o foco ou é minimizada — qualquer handler que trate isso como "encerrar"
-derruba a stack inteira. **Nenhum handler de sinal chama `process.exit`.**
-O encerramento real é sempre via `prodmaker stop` (taskkill silencioso nos
-PIDs do lock) ou taskkill manual.
+## Outras proteções (permanentes)
 
-## Runtime Permanente (fim do EBUSY)
-
-O servidor **nunca** deve rodar do cache do `npx` (`.npm/_npx/...`) — com o
-Node e o Python executando de lá, os arquivos do cache ficam travados e qualquer
-atualização falha com `EBUSY`. O comando `install` copia o código para
-`PRODMAKER_HOME/.runtime` e **não** roda o servidor; o comando `run` executa
-**sempre** de `.runtime` (spawn com `cwd` no runtime, frontend servido de
-`.runtime/frontend/dist`). O `storage/` (banco, logs, chaves) continua na
-**raiz** do `PRODMAKER_HOME` — dados do usuário nunca vivem dentro do
-`.runtime` (que é limpo no install).
-
-## Lock global
-
-`storage/prodmaker.pid` (JSON: launcher, backend, port, apiPort) mora no
-**home**, nunca no pacote nem no `.runtime`. O `run` mata instâncias antigas
-(PIDs do lock + donos das portas via netstat) antes de subir a nova; o `stop`
-mata a árvore inteira em silêncio. Um watchdog reergue o daemon em quedas
-silenciosas com teto de `MAX_REINICIOS`.
-
-## Portas: UI ≠ API
-
-`pickPort()` **testa** mas **não reserva** — duas chamadas seguidas podem
-devolver a mesma porta livre. A API é alocada **primeiro** e a UI varre a faixa
-**pulando** a porta da API (`pickPort(preferred, [apiPort])`). Nunca reverta
-essa ordem.
-
-## Comandos terminais
-
-Com o `setInterval` global no ar, `install`, `doctor` e `stop` **precisam**
-encerrar com `process.exit(0)` explícito no fim do trabalho (senão penduram
-para sempre). Só o `run` fica no ar.
+- **Binário BASE do venv + `PYTHONPATH`** (Windows): nunca `venv/Scripts/python.exe`
+  direto — o redirector abre console novo (janela preta).
+- **Janela preta é BUG CRÍTICO**: todo `spawnSync` (`taskkill`, `netstat`,
+  `powershell`) usa `windowsHide: true` + `stdio: 'ignore'`.
+- **Sem `cross-spawn`** no caminho crítico: ele embrulha em `cmd.exe /d /s /c` e
+  rasga as flags.
+- **Lock global** `storage/prodmaker.pid`; `run` mata instâncias antigas antes de
+  subir; `stop` mata a árvore em silêncio.
+- **Runtime Permanente**: `install` copia para `.runtime` e não roda o servidor;
+  `run` executa sempre de `.runtime`; `storage/` fica na raiz do home.
+- **Diagnóstico**: `crash.log` (código + stack de cada saída),
+  `launcher-debug.log` (APPEND com rotação), `app.log` (logs do filho) e o
+  espelho `[daemon]` no terminal.
+- **Watchdog de restart NÃO EXISTE** no modelo morte casada: comportamento
+  previsível (subiu → servindo; morreu → os dois juntos).
 
 ## Verificação obrigatória
 
 ```bash
-python tests/test_launcher_keepalive.py    # 15 verificações da arquitetura
-python tests/test_runtime_architecture.py  # separação install=copia / run=runtime
 node --check scripts/cli.mjs               # sintaxe
+python tests/test_launcher_keepalive.py    # travas da arquitetura (inclusive as proibições)
+python tests/test_runtime_architecture.py  # separação install=cópia / run=runtime
 ```
 
-O workflow `Publish npm package` roda os dois testes antes do publish: se
-falharem, **o npm não publica**. Falha local = falha no CI.
+O workflow `Publish npm package` roda os testes antes do publish: se falharem,
+**o npm não publica**. Falha local = falha no CI.

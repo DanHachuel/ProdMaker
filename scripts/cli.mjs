@@ -3,6 +3,7 @@
  * REGRA ZERO: este launcher NUNCA abre o navegador. Apenas imprime a URL.
  */
 import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import readline from "node:readline";
 import { createRequire } from "node:module";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -28,7 +29,7 @@ try {
 const spawn = crossSpawn || nodeSpawn;
 const APP_DIR = path.join(PKG_ROOT, "app");
 const REQUIREMENTS = path.join(PKG_ROOT, "requirements.txt");
-const APP_VERSION = "0.1.61";
+const APP_VERSION = "0.1.62";
 const DEFAULT_PORT = 8188;
 
 const STORAGE_FOLDERS = ["state", "pages", "produtos", "artifacts", "downloads", "logs"];
@@ -285,17 +286,18 @@ guardConsoleStream(process.stderr);
 
 let controlledStop = false;
 
-// beforeExit = o event loop ESVASIOU (não deve acontecer com o listen da UI no
+// beforeExit = o event loop ESVASIOU (não deve acontecer: ÂNCORA + readline no
 // ar). Registro SILENCIOSO (só arquivo) p/ não poluir install/doctor/stop.
 process.on("beforeExit", (code) => {
   launcherDbg(`[NODE] beforeExit (event loop vazio) code=${code}`);
 });
 process.on("exit", (code) => {
-  // O terminal NUNCA fecha sem imprimir o motivo. Modelo PandaNews: launcher e
-  // servidor têm vidas SEPARADAS — a saída do Node NÃO derruba o daemon.
+  // O terminal NUNCA fecha sem imprimir o motivo. MORTE CASADA: a saída do Node
+  // derruba o Python filho junto (ver derrubarJunto no commandRun) — não existe
+  // mais "servidor que segue no ar" depois que o launcher morre.
   const m = controlledStop
-    ? "[LAUNCHER] Encerrado - o servidor (daemon) foi finalizado junto."
-    : `[LAUNCHER] Launcher encerrado (codigo ${code}) - o servidor DAEMON segue no ar. Para parar: prodmaker stop`;
+    ? "[LAUNCHER] Encerrado - o servidor Python foi finalizado junto (morte casada)."
+    : `[LAUNCHER] Launcher encerrado (codigo ${code}) - o Python filho foi finalizado junto (morte casada).`;
   launcherDbg(m);
   // Só no `run` a mensagem de encerramento importa (trava absoluta). install/stop/
   // doctor têm mensagens próprias — a saída natural não vira o ruído
@@ -380,31 +382,33 @@ function pidVivo(pid) {
 
 
 // ---------------------------------------------------------------------------
-// ARQUITETURA PandaNews (portada) — DAEMON isolado + UI servida pelo Node.
+// ---------------------------------------------------------------------------
+// ARQUITETURA "MORTE CASADA" (hotfix 0.1.62 — regra do usuário, dono do produto):
+// o ProdMaker é um SaaS de terminal. O terminal FICA TRAVADO e o Ctrl+C (ou o
+// fechamento da janela) encerra Node E Python JUNTOS.
 //
-// 1) O Python sobe como DAEMON: grupo de processos próprio (detached +
-//    CREATE_NEW_PROCESS_GROUP), sem console (windowsHide), stdio em
-//    storage/logs/app.log e unref — a morte do launcher não o derruba e
-//    vice-versa. Fechar/minimizar/perder o foco do MobaXterm não mata nada.
-// 2) O launcher (Node) NÃO é segurado por setInterval/Promise/readline (todos
-//    falharam no PTY do MobaXterm): ele fica no ar porque tem um socket HTTP
-//    REAL em listen — o servidor de UI (.runtime/frontend/dist + proxy /api).
-// 3) Windows: binário BASE do venv + PYTHONPATH do venv — evita o redirector
-//    do venv, cujo processo neto abria um console novo (a janela preta de CMD).
+// 1) O Python é FILHO DIRETO do Node: TERMINANTEMENTE PROIBIDOS `detached: true`
+//    e `child.unref()` — o modelo daemon (sobreviver ao terminal) foi a causa do
+//    terminal "solto" e do Ctrl+C que não encerrava. Mantidas as proteções que
+//    NÃO conflitam: `windowsHide: true` (CREATE_NO_WINDOW — nada de janela
+//    preta), `creationFlags: CREATE_NEW_PROCESS_GROUP` (o Python não recebe o
+//    CTRL_C_EVENT bruto do console; quem encerra é o handler explícito, então o
+//    Ctrl+C é LIMPO) e `stdio` em FD de arquivo (logs em storage/logs/app.log).
+// 2) O launcher é travado por DOIS holds reais: a ÂNCORA (setInterval global sem
+//    unref) e o READLINE (stdin ativo). Nenhum encerra sozinho.
+// 3) Windows: binário BASE do venv + PYTHONPATH — evita o redirector do venv,
+//    cujo processo neto abria um console novo (a janela preta de CMD).
 // 4) Lock global storage/prodmaker.pid: `stop` e o kill preventivo do `run`
-//    matam o launcher e o daemon registrados (taskkill /PID /F /T silencioso).
+//    matam a árvore inteira (taskkill /PID /F /T silencioso).
 // ---------------------------------------------------------------------------
 
 const API_PORT_DEFAULT = 8189; // porta padrao do servidor
 const PORT_SCAN = 12; // faixa de fallback de portas
-// Watchdog: leituras ruins CONSECUTIVAS antes de reerguer o daemon e teto de
-// tentativas (sem teto, um daemon que nao sobe = loop infinito de spawns).
-// ATENCAO: estas constantes PRECISAM existir - o caminho de falha do watchdog
-// as referencia, e sem elas o reerguimento estourava ReferenceError silencioso
-// (hotfix 0.1.61: o watchdog NUNCA reergueu o daemon nas versoes anteriores).
-const FALHAS_PARA_REINICIAR = 3;
-const MAX_REINICIOS = 3;
-const CREATE_NEW_PROCESS_GROUP = 0x00000200; // flag Win32 — filhos NAO herdam os sinais do terminal
+// MORTE CASADA (hotfix 0.1.62): NÃO existe watchdog de restart. O Python é filho
+// direto; se ele morrer, o launcher avisa e encerra junto (evento 'exit' do
+// filho, em vigiarDaemon). Nada de FALHAS_PARA_REINICIAR/MAX_REINICIOS: regra
+// do usuário (dono do produto) — o modelo daemon terminou.
+const CREATE_NEW_PROCESS_GROUP = 0x00000200; // flag Win32 — filhos NAO herdem os sinais do terminal
 
 // Site-packages do venv (Windows: venv/Lib/site-packages; Unix: lib/pythonX.Y/...).
 function venvSitePackagesDir(home) {
@@ -525,6 +529,10 @@ let backendPid = null;
 // Encerramento gracioso (réplica do `encerrarSessao` do PandaNews): daemon pela
 // árvore de processos, lock limpo, saída limpa. `saida` injetável só para teste.
 function encerrarSessao(sinal, saida) {
+  // IDEMPOTENTE: Ctrl+C pode chegar por dois caminhos (process.on + rl.on) e o
+  // taskkill do filho também dispara o 'exit' dele. A segunda chamada não faz
+  // nada — sem mensagem duplicada e sem corrida.
+  if (controlledStop) return;
   controlledStop = true;
   const home = resolveHome();
   launcherDbg(`[STOP] encerrarSessao (${sinal || "pedido"}) — daemon pela arvore, lock limpo`);
@@ -580,7 +588,7 @@ function matarArvore(pid, opcoes = {}) {
   let morto = false;
   try {
     if (process.platform === "win32") {
-      const r = spawnSync("taskkill", ["/PID", String(pid), "/F", "/T"], { windowsHide: true, detached: true, stdio: "ignore" });
+      const r = spawnSync("taskkill", ["/PID", String(pid), "/F", "/T"], { windowsHide: true, stdio: "ignore" });
       morto = r.status === 0;
     } else {
       process.kill(-pid, "SIGKILL");
@@ -718,13 +726,9 @@ async function matarInstanciasAntigas(home, uiBase, apiBase) {
 
 // Um daemon já vivo (lido do LOCK GLOBAL) — o watchdog reaproveita em vez de
 // empilhar outra instância (backend duplicado fazia a porta "morrer" pro proxy).
-async function backendJaRodando(home) {
-  const lock = lerPidGlobal(home);
-  if (!lock || !lock.backend || !pidVivo(lock.backend)) return null;
-  const port = lock.apiPort;
-  if (port && (await portaAberta(port))) return { pid: lock.backend, port };
-  return null;
-}
+// (backendJaRodando removido no hotfix 0.1.62: sem watchdog de restart e sem
+// daemon que sobreviva ao launcher, não existe instância "reaproveitável" — o
+// filho morre junto e o `run` sempre sobe um novo.)
 
 // A porta aceita conexão TCP? (probe real — uvicorn ouvindo.)
 function portaAberta(port) {
@@ -743,11 +747,12 @@ function portaAberta(port) {
 }
 
 
-// Sobe o daemon Python (app.main) em grupo de processos PRÓPRIO: detached
-// (CREATE_NEW_PROCESS_GROUP), windowsHide (sem janela preta), stdio em FD de
-// arquivo (storage/logs/app.log — o terminal não o controla) e unref (o
-// launcher não morre com o daemon e vice-versa). No Windows: binário BASE +
-// PYTHONPATH do venv (ver pythonBin/pythonEnv).
+// Sobe o PYTHON FILHO (app.main) — direto, SEM daemon. Mantém o grupo de
+// processos próprio (CREATE_NEW_PROCESS_GROUP: o Python não recebe o
+// CTRL_C_EVENT bruto do console), windowsHide (sem janela preta) e stdio em FD
+// de arquivo (storage/logs/app.log — o terminal não herda o console). PROIBIDOS
+// `detached: true` e `child.unref()`: a morte do Node leva o Python junto.
+// No Windows: binário BASE + PYTHONPATH do venv (ver pythonBin/pythonEnv).
 function spawnDaemon(home, rt, apiPort) {
   const bin = pythonBin(home);
   const logPath = storagePath(home, "logs", "app.log");
@@ -762,25 +767,39 @@ function spawnDaemon(home, rt, apiPort) {
   // `windowsHide`/`creationFlags`/`stdio` — a tríade inteira — e (b) deixa um
   // wrapper cmd.exe na árvore, cuja morte leva o daemon junto. python.exe é um
   // executável direto: o spawn nativo do Node entrega as flags exatas.
+  // ---------------------------------------------------------------------------
+  // MODELO "FILHO DIRETO" (regra do usuário, dono do produto — hotfix 0.1.62):
+  // o ProdMaker é um SaaS de terminal: o terminal TEM de ficar travado e o
+  // Ctrl+C (ou fechar a janela) encerra Node E Python JUNTOS.
+  // TERMINANTEMENTE PROIBIDO aqui: `detached: true` e `child.unref()` — o modelo
+  // daemon (sobreviver ao terminal) causava terminal "solto" e Ctrl+C morto.
+  // O Python é filho direto: a morte do Node leva o Python junto.
+  // Mantidas as proteções que NÃO conflitam:
+  //   - `windowsHide: true` (CREATE_NO_WINDOW): nunca abre janela preta de CMD;
+  //   - `creationFlags: CREATE_NEW_PROCESS_GROUP`: o Python NÃO recebe o
+  //     CTRL_C_EVENT brutural do console — quem encerra é o handler explícito
+  //     (encerrarSessao → taskkill /F /T), então o Ctrl+C é LIMPO (sem 0xC000013A);
+  //   - `stdio` em FD de arquivo: logs em storage/logs/app.log sem herdar console.
+  // ---------------------------------------------------------------------------
   const filho = nodeSpawn(bin, pythonArgsFor(bin), {
     cwd: rt, // RUNTIME PERMANENTE: executa de .runtime, nunca do cache do npx
-    detached: true, // grupo PRÓPRIO: imune ao CTRL_C_EVENT do console (0xC000013A)
-    creationFlags: process.platform === "win32" ? CREATE_NEW_PROCESS_GROUP : 0,
+    creationFlags: process.platform === "win32" ? CREATE_NEW_PROCESS_GROUP : 0, // sem sinais do terminal
     windowsHide: true, // CREATE_NO_WINDOW: nunca abre janela de CMD
     stdio: ["ignore", logFd, logFd], // saída direto no arquivo (append) - não herda console
     env: pythonEnv(home, apiPort),
     shell: false,
   });
   fs.closeSync(logFd); // o filho tem sua própria cópia herdada
-  filho.unref(); // o Node pode sair sem arrastar o daemon junto
   return filho;
 }
 // ---------------------------------------------------------------------------
-// ESPELHO DO LOG DO DAEMON no terminal (hotfix 0.1.61 — "terminal acompanha o
-// Python"). O daemon escreve em storage/logs/app.log via stdio em FD; aqui as
+// ---------------------------------------------------------------------------
+// ESPELHO DO LOG DO FILHO no terminal (hotfix 0.1.61 — "terminal acompanha o
+// Python"). O filho escreve em storage/logs/app.log via stdio em FD; aqui as
 // linhas NOVAS são lidas do arquivo (por offset) e ecoadas com o prefixo
-// [daemon]. NUNCA usa stdio 'pipe': um pipe seria fechado na morte do launcher
-// e o Python levaria BrokenPipe junto — o daemon TEM de sobreviver ao launcher.
+// [daemon]. NUNCA usa stdio 'pipe': no modelo MORTE CASADA o pipe teria de
+// quebrar na morte do launcher para o Python morrer junto — e um pipe herdado
+// daria BrokenPipe (traceback feio) em vez de morte limpa via taskkill.
 // Melhor-esforço: o arquivo é a fonte da verdade; o espelho não pode derrubar
 // nada (guarda de console + try/catch em cada passo).
 // ---------------------------------------------------------------------------
@@ -813,7 +832,8 @@ function espelharLogsDoDaemon(logPath) {
       } catch {}
     }
   }, 1000);
-  timer.unref(); // quem segura o event loop é a ANCORA, nunca este espelho
+  // timer REF'erado de propósito: no modelo morte casada, quanto mais handles
+  // ativos segurando o Event Loop, melhor — o terminal TEM de ficar travado.
   return timer;
 }
 
@@ -1148,11 +1168,11 @@ async function commandRun() {
     process.exit(1);
   }
 
-  // PORTA PÚBLICA ÚNICA (réplica do espírito PandaNews + critério do usuário):
-  // o daemon Python serve a UI (frontend/dist com SPA fallback) E a API na
-  // MESMA porta — que é o que o app faz nativamente. Sem proxy Node no caminho:
-  // se o launcher Node morrer (terminal, npx, kill externo), o SERVIDOR CONTINUA
-  // RESPONDENDO na porta. O Node fica só como supervisor (âncora + watchdog).
+  // PORTA PÚBLICA ÚNICA: o PYTHON FILHO serve a UI (frontend/dist com SPA
+  // fallback) E a API na MESMA porta — é o que o app faz nativamente. NÃO há
+  // proxy Node no caminho e NÃO há daemon: no modelo MORTE CASADA (regra do
+  // usuário) o terminal fica travado e, se o launcher morrer, o Python morre
+  // JUNTO — "Node e Python morrem juntos" É o comportamento correto.
   const port = await pickPort(preferred);
   if (!port) {
     console.error(`Nenhuma porta disponível entre ${preferred} e ${preferred + 11}.`);
@@ -1171,32 +1191,22 @@ async function commandRun() {
   // ERR_CONNECTION_REFUSED no navegador durante o boot (2-5s de import do
   // FastAPI + abertura do SQLite): o usuário abria o site e nada respondia.
 
-  // ISOLAMENTO DO GRUPO DE PROCESSOS — fix do STATUS_CONTROL_C_EXIT (0xC000013A).
-  // O MobaXterm envia CTRL_C_EVENT ao grupo do console; se o Python estiver no MESMO
-  // grupo, ele morre junto. Solucao (modelo PandaNews): o Python sobe em grupo
-  // PROPRIO (CREATE_NEW_PROCESS_GROUP + detached + windowsHide + stdio em
-  // arquivo), completamente isolado da janela do terminal, e o launcher fica no
-  // ar por um socket HTTP REAL (o servidor de UI) — nunca por timer, promise ou
-  // readline (todos falharam no PTY do MobaXterm). O Python tambem ignora Ctrl
-  // via SetConsoleCtrlHandler (app/main.py).
-
   // -------------------------------------------------------------------------
-  // ABSORÇÃO DE SINAIS (regra inviolável do launcher) — o app "encerrava
-  // sozinho" no MobaXterm porque a janela perde o foco / é minimizada e o
-  // terminal envia SIGINT/SIGHUP ESPÚRIOS: qualquer handler que trate esses
-  // sinais como "encerrar" derruba a stack inteira.
-  //   • Windows: SIGINT e SIGHUP são ABSORVIDOS (só log) — o launcher NÃO
-  //     morre e o daemon (já isolado) também não.
-  //   • Linux/macOS: CTRL+C (SIGINT) encerra o launcher E o daemon; SIGHUP
-  //     (terminal fechando) NÃO derruba o daemon — ele segue no ar.
-  // Nota: no modelo PandaNews, encerrar o launcher NÃO derruba o servidor — o
-  // encerramento real é sempre via `prodmaker stop` (ou taskkill no PID).
+  // ISOLAMENTO DO GRUPO + SINAIS (hotfix 0.1.62 — modelo morte casada).
+  // CREATE_NEW_PROCESS_GROUP: o Python NÃO recebe o CTRL_C_EVENT bruto do
+  // console (0xC000013A). Quem encerra é o handler EXPLÍCITO (encerrarSessao:
+  // taskkill /F /T + lock limpo + exit) — o Ctrl+C é LIMPO, sem return code
+  // fantasma. O launcher fica no ar pela ÂNCORA (setInterval global sem unref)
+  // + READLINE (stdin ativo): os DOIS holds juntos travam o terminal.
+  // SIGHUP (perder foco/minimizar no MobaXterm) continua ABSORVIDO — não derruba
+  // nada. O Python também ignora Ctrl via SetConsoleCtrlHandler (app/main.py).
   // -------------------------------------------------------------------------
   // 1) MATA A INSTÂNCIA ANTERIOR antes de subir a nova (lock global + porta).
   await matarInstanciasAntigas(home, preferred);
 
-  // 2) DAEMON PYTHON — binário base + PYTHONPATH, detached, stdio em
-  //    storage/logs/app.log, unref. Vive isolado do terminal e serve a UI.
+  // 2) PYTHON FILHO — binário base + PYTHONPATH, grupo próprio, stdio em
+  //    storage/logs/app.log. SEM detached, SEM unref: morre junto com o launcher
+  //    (morte casada) e serve a UI na porta pública.
   console.log("Aguardando o servidor ficar pronto...");
   const filho = spawnDaemon(home, rt, port);
   backendPid = filho.pid;
@@ -1221,9 +1231,15 @@ async function commandRun() {
   const vigiarDaemon = (filhoAtual) => {
     filhoAtual.on("exit", (code, signal) => {
       daemonMorreu = true;
+      // Desligamento PROPOSITAL (Ctrl+C/stop): o filho morreu porque nós
+      // mandamos matar — não é alarme, não é morte casada.
+      if (controlledStop) {
+        launcherDbg(`[DAEMON] filho ${filhoAtual.pid} encerrado junto (desligamento proposital)`);
+        return;
+      }
       const porque = signal ? `sinal ${signal}` : `codigo ${code ?? "null"}`;
       console.error(`\n[ERRO FATAL] O servidor Python morreu (${porque}).`);
-      launcherDbg(`[DAEMON] python pid=${filhoAtual.pid} morreu (${porque}) — watchdog decide o reinicio`);
+      launcherDbg(`[DAEMON] python pid=${filhoAtual.pid} morreu (${porque}) — morte casada: encerrando o launcher`);
       try {
         const linhas = fs
           .readFileSync(storagePath(home, "logs", "app.log"), "utf8")
@@ -1234,6 +1250,9 @@ async function commandRun() {
       } catch {
         console.error("  (app.log indisponivel)");
       }
+      // Morte casada: sem servidor não faz sentido terminal "solto" — o launcher
+      // encerra junto (o atraso deixa o usuário ler o erro antes de a janela fechar).
+      setTimeout(() => process.exit(1), 1200);
     });
   };
   vigiarDaemon(filho);
@@ -1273,80 +1292,67 @@ async function commandRun() {
     process.exit(1);
   }
 
-  // 4) WATCHDOG de saúde do daemon (réplica do PandaNews). O spawn destacado não
-  //    emite eventos de exit confiáveis — a saúde é polida a cada 10s.
-  //    FALHAS_PARA_REINICIAR leituras ruins consecutivas reerguem o daemon, mas
-  //    no MÁXIMO MAX_REINICIOS vezes (sem teto, um backend que não sobe viraria
-  //    loop infinito de spawns — e cada spawn no Windows é candidato a uma
-  //    janela de console). unref: quem segura o event loop é a ÂNCORA
-  //    (manterLauncherVivo), não o timer.
-  let falhasSaude = 0;
-  let reinicios = 0;
-  const watchdog = setInterval(async () => {
-    launcherDbg(`[WATCHDOG] tick pid=${backendPid} porta=${port}`);
-    const saudavel = await waitReady(port, 4000);
-    if (saudavel) {
-      falhasSaude = 0;
-      reinicios = 0;
-      return;
-    }
-    falhasSaude += 1;
-    // Log de cada batida: sem isso, uma morte do daemon (ou um watchdog que não
-    // reage) era indebugável — o terminal só via o silêncio.
-    launcherDbg(`[WATCHDOG] falha ${falhasSaude}/${FALHAS_PARA_REINICIAR} — daemon ${daemonMorreu ? "MORTO" : "mudo"} (pid ${backendPid}) porta ${port}`);
-    if (falhasSaude < FALHAS_PARA_REINICIAR) return;
-    if (reinicios >= MAX_REINICIOS) {
-      clearInterval(watchdog);
-      console.error("");
-      console.error(`O servidor não respondeu em http://127.0.0.1:${port} após ${MAX_REINICIOS} tentativas de reinício.`);
-      console.error("O launcher está sendo encerrado para não entrar em loop infinito.");
-      console.error("Diagnóstico completo em: " + storagePath(home, "logs", "app.log"));
-      console.error("Se a porta estiver ocupada por outra instância, rode `prodmaker stop`.");
-      matarArvore(backendPid, { forcar: true, motivo: "teto de reinicios do watchdog" });
-      limparPidGlobal(home);
-      process.exit(1);
-      return;
-    }
-    falhasSaude = 0;
-    const existente = await backendJaRodando(home);
-    if (existente) {
-      console.log(`Servidor já em execução (PID ${existente.pid}) na porta ${existente.port} - reaproveitando.`);
-      backendPid = existente.pid;
-      escreverPidGlobal(home, process.pid, backendPid, port, port);
-      return;
-    }
-    reinicios += 1;
-    launcherDbg(`[WATCHDOG] reiniciando daemon (tentativa ${reinicios}/${MAX_REINICIOS}) na porta ${port}`);
-    console.error(`[ProdMaker] Servidor não responde - reiniciando (${reinicios}/${MAX_REINICIOS})...`);
-    const novo = spawnDaemon(home, rt, port);
-    backendPid = novo.pid;
-    vigiarDaemon(novo); // o daemon reerguido também é vigiado (morte não passa em silêncio)
-    escreverPidGlobal(home, process.pid, backendPid, port, port);
-  }, 10000);
-  watchdog.unref();
+  // -------------------------------------------------------------------------
+  // 4) MORTE CASADA (modelo "filho direto" — regra do usuário, dono do produto):
+  //    o Python é filho direto do Node. Se o Python morrer, o launcher AVISA
+  //    ([ERRO FATAL] O servidor Python morreu. + últimas linhas do log — nada
+  //    morre em silêncio, regra do diagnostics-guard) e encerra JUNTO: terminal
+  //    "solto" com servidor morto era exatamente o sintoma relatado.
+  //    NÃO há restart automático: no modo terminal-servidor o comportamento é
+  //    previsível (subiu -> servindo; morreu -> os dois juntos).
+  //    A detecção é pelo evento 'exit' do filho — confiável SEM detached.
+  // -------------------------------------------------------------------------
+  const derrubarJunto = () => {
+    try {
+      if (backendPid) matarArvore(backendPid, { forcar: true, motivo: "morte casada (launcher encerrando)" });
+    } catch {}
+  };
+  // Qualquer saída do Node (exit normal, Ctrl+C, erro, fechamento da janela)
+  // leva o filho junto — "Node e Python morrem juntos" É o comportamento correto.
+  process.on("exit", derrubarJunto);
 
   // -------------------------------------------------------------------------
-  // ÂNCORA DO LAUNCHER (réplica do `manterLauncherVivo` do PandaNews) — chamada
-  // de novo aqui por garantia: timer com o maior valor aceito pelo Node
-  // (~24.8 dias, handle ativo que nunca dispara) + stdin.resume() mantendo o
-  // TTY ligado. Com handle ativo o Event Loop NÃO pode drenar — o launcher não
-  // se encerra sozinho. E, diferentemente de antes, quem serve a UI é o DAEMON:
-  // mesmo que este launcher morra, o servidor continua respondendo na porta.
+  // ÂNCORA DO LAUNCHER — mantém o Event Loop ativo (handle real). Em conjunto
+  // com o READLINE (que trava o terminal), o launcher NÃO encerra sozinho.
   // -------------------------------------------------------------------------
   manterLauncherVivo();
   // HEARTBEAT (regra inviolável do diagnostics-guard): se o launcher morrer por
   // um kill externo (taskkill /F, fechamento de console — que NÃO roda o
-  // handler de exit), o arquivo fica com a data da última vida. Uma morte
-  // silenciosa passa a ser "morreu entre 14:22:09 e 14:22:19", não um mistério.
+  // handler de exit), o arquivo fica com a data da última vida.
   const heartbeatPath = storagePath(home, "logs", "launcher-heartbeat");
   const bater = () => {
     try {
-      fs.writeFileSync(heartbeatPath, `${new Date().toISOString()} launcher=${process.pid} daemon=${backendPid} porta=${port}\n`);
+      fs.writeFileSync(heartbeatPath, `${new Date().toISOString()} launcher=${process.pid} filho=${backendPid} porta=${port}\n`);
     } catch {}
   };
   bater();
-  setInterval(bater, 10000).unref(); // o loop já é segurado pela ÂNCORA
-  launcherDbg(`[RUN] holds ativos: ancora(keepAliveTimer+stdin.resume) — daemon pid ${backendPid} porta ${port}`);
+  setInterval(bater, 10000); // ref'erado: mais um handle segurando o terminal travado
+
+  // -------------------------------------------------------------------------
+  // TRAVA DO TERMINAL (regra do usuário): o terminal FICA TRAVADO.
+  //   - readline mantém o stdin ativo (o terminal não "solta");
+  //   - Ctrl+C (SIGINT — pelo processo E pelo readline) encerra LIMPO:
+  //     taskkill /F /T no filho + lock limpo + process.exit(0) -> volta ao prompt;
+  //   - fechamento REAL da janela (close do readline com stdin.isTTY) encerra os
+  //     dois juntos — sem órfão. Em stdin NÃO-tty (pipe/redirecionamento/CI) o EOF
+  //     precoce NÃO derruba nada (senão um pipe qualquer fecharia o app sozinho).
+  // -------------------------------------------------------------------------
+  launcherDbg(`[RUN] holds ativos: ancora(timer) + readline(stdin) — filho pid ${backendPid} porta ${port}`);
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const encerrarAgora = (origem) => encerrarSessao(origem);
+  // Ctrl+C: o readline pode interceptar o SIGINT antes do processo — os dois
+  // caminhos (rl.on e os process.on do topo do arquivo) levam a encerrarSessao,
+  // que e IDEMPOTENTE (guarda controlledStop) e faz taskkill /F /T + exit(0).
+  rl.on("SIGINT", () => encerrarAgora("Ctrl+C(readline)"));
+  rl.on("close", () => {
+    launcherDbg("[READLINE] terminal/stdin fechou");
+    if (process.stdin && process.stdin.isTTY) {
+      console.error("\n[LAUNCHER] Terminal fechado. Encerrando...");
+      encerrarAgora("close(readline)");
+      return;
+    }
+    launcherDbg("[READLINE] stdin nao-tty fechou - launcher mantido (use prodmaker stop)");
+  });
 }
 
 async function commandStop() {

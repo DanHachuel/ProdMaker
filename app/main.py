@@ -32,7 +32,7 @@ from .services.store import PRODMAKER_HOME, STORAGE, STATE, ensure_state_dir, ge
 shutdown.instalar()
 configure_logging()
 
-APP_VERSION = "0.1.61"
+APP_VERSION = "0.1.62"
 COOKIE_NAME = "prodmaker_session"
 SESSION_DAYS = 30
 MASTER_ALIAS = "admin"
@@ -334,7 +334,7 @@ def health():
 
 @app.get("/api/version")
 def version():
-    return {"version": APP_VERSION, "canonical": "0.1.61"}
+    return {"version": APP_VERSION, "canonical": "0.1.62"}
 
 
 @app.get("/api/settings")
@@ -550,8 +550,59 @@ def _ignorar_ctrl_windows() -> None:
         pass
 
 
+def _vigiar_pai_windows() -> None:
+    """MORTE CASADA (hotfix 0.1.62): quem manda é o usuário — o ProdMaker é um
+    app de TERMINAL. Sem `detached` no launcher, o Python é filho direto do Node;
+    mesmo assim, um `taskkill /F` no Node (ou um crash) não roda handlers e
+    deixaria o Python órfão. Esta thread abre um handle de sincronização do
+    processo PAI e o aguarda: quando o pai morre, o servidor encerra junto.
+
+    Falha em abrir o handle (permissão, ppid inexistente) = segue normalmente:
+    a vigia é rede de segurança, nunca bloqueia o boot."""
+    import sys
+    import threading
+
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ppid = os.getppid()
+        if ppid <= 0:
+            return
+
+        SYNCHRONIZE = 0x00100000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, ppid)
+        if not handle:
+            return  # pai já morreu ou sem permissão: nada a vigiar
+
+        def _vigia():
+            try:
+                kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)  # INFINITE
+            except Exception:
+                return
+            finally:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+            # O PAI morreu: morrer junto (encerramento limpo, sem traceback).
+            try:
+                shutdown.encerrar(0)
+            except BaseException:
+                import os as _os
+
+                _os._exit(0)
+
+        threading.Thread(target=_vigia, name="vigia-do-pai", daemon=True).start()
+    except Exception:
+        pass  # a vigia nunca pode impedir o servidor de subir
+
+
 if __name__ == "__main__":
     _ignorar_ctrl_windows()
+    _vigiar_pai_windows()
     porta = int(os.environ.get("PRODMAKER_PORT") or 8188)
     print(f"[ProdMaker] Iniciando em http://127.0.0.1:{porta} — mantenha esta janela aberta (CTRL+C para encerrar).")
     print(f"[ProdMaker] Log persistente: {PRODMAKER_HOME / 'storage' / 'logs' / 'app.log'}")

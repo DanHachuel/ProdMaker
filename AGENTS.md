@@ -15,7 +15,7 @@ Violação = bug crítico, corrigir antes de qualquer publicação.
 É PROIBIDO criar/publicar versões que abram qualquer janela/tela nativa de CMD
 (cmd.exe/console) no computador do usuário. Todo processo filho (Python/worker)
 deve subir sem alocar console novo: no Windows use `windowsHide: true`
-(CREATE_NO_WINDOW) e, para o servidor, `detached: true` + o **binário base do
+(CREATE_NO_WINDOW) e, para o servidor, o **binário base do
 venv com o `site-packages` no `PYTHONPATH`** — o `venv/Scripts/python.exe` é um
 redirecionador cujo processo neto nasce sem as flags de ocultação e abriria um
 console novo (a janela preta). O launcher só
@@ -27,51 +27,67 @@ qualquer publicação.
 O launcher (`scripts/cli.mjs`) NÃO pode morrer sozinho. O MobaXterm envia sinais
 espúrios (SIGINT/SIGHUP) quando a janela perde o foco ou é minimizada, e escrever
 em console fechado gera EPIPE — ambos já derrubaram o app sem motivo. Por isso:
-1. **Trava GLOBAL inquebrável + zero `process.exit` por sinal:** no topo do
-   `cli.mjs` existe um `setInterval(() => {}, 60000)` **global, sem `.unref()`** —
-   o Event Loop do Node NUNCA esvazia (PTY do MobaXterm, perda de foco, EOF
-   espúrio, stdin fechado). O `readline` foi **removido** porque causava FALSO
-   EOF no PTY (`stdin.isTTY` = true) e encerrava o launcher no meio da execução.
-   - o Python sobe como **daemon isolado**: binário **base** do venv +
-     `PYTHONPATH` do venv (Windows), `spawn` com `detached: true`,
-     `windowsHide: true`, `stdio: ['ignore', logFd, logFd]` (logs em
-     `storage/logs/app.log`), `creationFlags: CREATE_NEW_PROCESS_GROUP` e
-     `child.unref()` — fechar/minimizar/perder o foco **não** derruba nada;
-   - o launcher fica no ar pelos **dois holds reais**: o `http.listen()` do
-     servidor de UI (serve `.runtime/frontend/dist` com SPA fallback e encaminha
-     `/api`, `/legal`, `/pages` e `/track` para o daemon na porta 8189) **E** o
-     `setInterval` global inquebrável acima. Consequência: `install`, `doctor` e
-     `stop` (comandos terminais) encerram com `process.exit(0)` explícito no fim
-     do trabalho. **Nenhum handler de sinal chama `process.exit`** — todos apenas
-     registram; encerrar é sempre via `prodmaker stop` ou taskkill nos PIDs do
-     lock. Um interceptor global (`process.on('exit')`) grava código + stack em
-     `storage/logs/crash.log` — a prova de quem matou o processo, mesmo com o
-     terminal já morto.
-   - o lock global `storage/prodmaker.pid` (JSON: launcher + backend + portas)
-     permite ao `stop` encerrar tudo com `taskkill /PID /F /T` **silencioso**, e
-     ao `run` matar instâncias antigas (PIDs do lock + donos das portas via
-     netstat) antes de subir a nova. Watchdog reergue o daemon em quedas
-     silenciosas, com teto de `MAX_REINICIOS`.
-2. **Absorção de Sinais:** os sinais `SIGINT` e `SIGHUP` DEVEM ser ignorados no
-   Windows (apenas logar). O encerramento real é via comando `prodmaker stop`,
-   fechamento da janela ou `taskkill`. Em Linux/macOS, CTRL+C encerra normal.
+1. **MORTE CASADA (regra do dono do produto — hotfix 0.1.62):** o ProdMaker é um
+   SaaS de TERMINAL: o terminal FICA TRAVADO e o Ctrl+C (ou fechar a janela)
+   encerra Node E Python juntos, limpo. **TERMINANTEMENTE PROIBIDOS
+   `detached: true` e `child.unref()` no spawn do Python** — o modelo daemon
+   (sobreviver ao terminal) causou terminal "solto" e Ctrl+C que não encerrava.
+   - o Python é **FILHO DIRETO**: `nodeSpawn` com `cwd` no `.runtime`,
+     `windowsHide: true`, `creationFlags: CREATE_NEW_PROCESS_GROUP` (o Python não
+     recebe o `CTRL_C_EVENT` bruto — quem encerra é o handler explícito, então o
+     Ctrl+C é LIMPO) e `stdio: ['ignore', logFd, logFd]` em
+     `storage/logs/app.log`. No Windows: binário **base** do venv + `PYTHONPATH`
+     (evita o redirector, que abria console novo/janela preta);
+   - o terminal é travado por **DOIS holds reais, juntos**: a ÂNCORA
+     (`setInterval` global com o maior valor aceito, **sem `.unref()`**, +
+     `stdin.resume()`) **E** o `readline.createInterface` ouvindo o `stdin`;
+   - **Ctrl+C encerra limpo**: `process.on('SIGINT')` **e** `rl.on('SIGINT')`
+     chamam `encerrarSessao` → `taskkill /PID /F /T` no filho + lock limpo +
+     `process.exit(0)` (volta ao prompt). Fechar a janela (close do readline com
+     `stdin.isTTY`) encerra os dois juntos; em stdin não-tty (pipe/CI) o EOF
+     precoce NÃO derruba nada;
+   - **morte casada**: qualquer saída do Node (`process.on('exit')`) leva o filho
+     junto; se o filho morrer, o launcher imprime
+     `[ERRO FATAL] O servidor Python morreu.` + últimas linhas do log e encerra
+     também. Nada morre em silêncio. **NÃO existe watchdog de restart**;
+   - quem serve a porta pública (UI + API) é o **PYTHON** — sem proxy Node no
+     caminho;
+   - `install`, `doctor` e `stop` (comandos terminais) encerram com
+     `process.exit(0)` explícito no fim do trabalho;
+   - o lock global `storage/prodmaker.pid` permite ao `stop` encerrar tudo com
+     `taskkill /PID /F /T` **silencioso**, e ao `run` matar instâncias antigas
+     (PIDs do lock + donos das portas via netstat) antes de subir a nova. Um
+     interceptor global grava código + stack em `storage/logs/crash.log`; o
+     `launcher-debug.log` é APPEND com rotação; o terminal espelha o `app.log`
+     do filho com o prefixo `[daemon]`.
+2. **Absorção de Sinais:** `SIGHUP` (perda de foco/minimizar do MobaXterm — sinal
+   ESPÚRIO) DEVE ser absorvido (apenas logar). `SIGINT` (Ctrl+C) e `SIGTERM`
+   DEVEM encerrar limpo via `encerrarSessao` (taskkill na árvore do filho + lock
+   limpo + `process.exit(0)`). O encerramento real também está disponível via
+   comando `prodmaker stop` ou taskkill manual nos PIDs do lock.
 3. **Guarda da Consola:** a função `guardConsoleStream` NUNCA deve ser removida
    (absorve EPIPE e espelha os logs em `storage/logs/launcher_console.log`).
 4. **Isolamento de Workers:** processos filhos DEVEM ser iniciados com
    `CREATE_NEW_PROCESS_GROUP` (0x00000200) — não herdam os sinais do terminal.
-4b. **Terminal acompanha o Python (nada morre em silêncio):** o `run` espelha as
-   linhas novas de `storage/logs/app.log` no terminal (prefixo `[daemon]`, por
-   offset — NUNCA `stdio: 'pipe'`, que derrubaria o daemon com BrokenPipe na
-   morte do launcher); na morte do daemon o launcher imprime
-   `[ERRO FATAL] O servidor Python morreu.` + últimas linhas do log. O watchdog
-   reergue o daemon com teto (`MAX_REINICIOS`) — as constantes
-   `FALHAS_PARA_REINICIAR`/`MAX_REINICIOS` PRECISAM existir declaradas (sem elas
-   o reerguimento estourava ReferenceError silencioso — hotfix 0.1.61).
-5. **Trava de regressão:** `tests/test_launcher_keepalive.py` falha se qualquer
-   uma das proteções acima for removida (listen HTTP como trava do terminal,
-   daemon detached/unref/stdio-em-arquivo, binário base + PYTHONPATH, lock
-   `prodmaker.pid` + taskkill silencioso, kill de instâncias antigas, watchdog
-   com teto); rodar antes de publicar (CI).
+4b. **Terminal acompanha o Python (nada morre em silêncio):** o `run`
+   espelha as linhas novas de `storage/logs/app.log` no terminal (prefixo
+   `[daemon]`, por offset — NUNCA `stdio: 'pipe'`: no modelo MORTE CASADA o
+   pipe precisa poder QUEBRAR na morte do launcher para o filho morrer junto,
+   e um pipe herdado daria BrokenPipe em vez de morte limpa via taskkill); na
+   morte do filho o launcher imprime `[ERRO FATAL] O servidor Python morreu.`
+   + últimas linhas do log e encerra JUNTO. Não existe watchdog de restart
+   (morte casada — hotfix 0.1.62).
+5. **Trava de regressão:** `tests/test_launcher_keepalive.py` falha se
+   qualquer uma das proteções acima for removida — INCLUDINDO as
+   proibições: o teste FALHA se encontrar `detached: true` ou `.unref()`
+   no código, se o `readline.createInterface` não estiver presente, se o
+   `SIGINT` não estiver mapeado para o encerramento (`encerrarSessao` +
+   `process.exit`), se a morte casada (`process.on('exit')` derrubando o filho)
+   ou o alarme `[ERRO FATAL]` desaparecerem, ou se o watchdog de restart voltar.
+   Também trava: binário base + `PYTHONPATH`, `windowsHide`, grupo próprio,
+   stdio em arquivo, guarda anti-EPIPE, SIGHUP absorvido, lock `prodmaker.pid`
+   + taskkill silencioso e kill de instâncias antigas no `run`; rodar antes
+   de publicar (CI).
 
 ## 🚨 REGRA INVIOLÁVEL: RUNTIME PERMANENTE (fim do EBUSY)
 O servidor **nunca** deve rodar do cache do `npx` (`.npm/_npx/...`). Com o Node e

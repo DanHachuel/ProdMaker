@@ -3,6 +3,63 @@
 Todas as versões seguem a etiqueta visual `MAJOR.MINOR.PATCH` com patch de dois dígitos
 (o registry NPM normaliza `0.1.00` → `0.1.0`).
 
+## 0.1.62 — 2026-12-05
+
+- **FIM DO MODELO DAEMON + Ctrl+C OBRIGATÓRIO (regra do dono do produto).**
+  Regressão grave nas versões 0.1.5x: o terminal voltava sozinho ao
+  `PS C:\...>` e o Ctrl+C não encerrava — causados pelo modelo "daemon"
+  (`detached: true` + `child.unref()`). O ProdMaker é um SaaS de **terminal**:
+  o terminal FICA TRAVADO e o Ctrl+C (ou fechar a janela) encerra Node **E**
+  Python juntos, limpo.
+- **`scripts/cli.mjs` — morte casada:**
+  - `spawnDaemon`: **removidos `detached: true` e `child.unref()`** — o Python é
+    filho direto. Mantidas as proteções que não conflitam: `windowsHide: true`
+    (CREATE_NO_WINDOW — nada de janela preta), `creationFlags:
+    CREATE_NEW_PROCESS_GROUP` (o Python não recebe o `CTRL_C_EVENT` bruto; quem
+    encerra é o handler explícito, então o Ctrl+C é LIMPO, sem 0xC000013A) e
+    `stdio: ['ignore', logFd, logFd]` em `storage/logs/app.log`;
+  - **trava do terminal**: `readline.createInterface({ input: process.stdin,
+    output: process.stdout })` + a ÂNCORA global (`setInterval` sem unref +
+    `stdin.resume()`) — os DOIS holds juntos;
+  - **Ctrl+C encerra limpo**: `process.on('SIGINT')` **e** `rl.on('SIGINT')`
+    chamam `encerrarSessao` → `taskkill /PID /F /T` no filho + lock limpo +
+    `process.exit(0)` (volta ao prompt). `encerrarSessao` ficou IDEMPOTENTE
+    (Ctrl+C pode chegar por dois caminhos);
+  - **fechar a janela** (close do readline com `stdin.isTTY`) encerra os dois
+    juntos; em stdin **não-tty** (pipe/redirecionamento/CI) o EOF precoce NÃO
+    derruba nada;
+  - `process.on('exit', derrubarJunto)`: qualquer saída do Node leva o filho
+    junto;
+  - **removido o watchdog de restart** (comportamento previsível: subiu →
+    servindo; morreu → os dois juntos) e o código morto associado
+    (`backendJaRodando`, `MAX_REINICIOS`/`FALHAS_PARA_REINICIAR`);
+  - mantidos o espelho `[daemon]` do app.log no terminal e o alarme
+    `[ERRO FATAL] O servidor Python morreu.` (+ últimas linhas do log), agora
+    encerrando o launcher junto.
+- **`app/main.py` — vigia do pai (morte casada real):** no Windows, uma thread
+  abre um handle de sincronização do processo pai (o Node) e o aguarda; quando o
+  pai morre — inclusive por `taskkill /F`, que NÃO roda handlers de exit — o
+  servidor encerra junto, sem órfão. Falha ao abrir o handle nunca bloqueia o boot.
+- **`.agents/skills/launcher-architecture-guard/SKILL.md` reescrita**:
+  PROÍBE EXPRESSAMENTE `detached: true`/`child.unref()` no spawn do Python e
+  EXIGE readline travando o terminal + SIGINT → taskkill + `process.exit(0)`.
+- **`tests/test_launcher_keepalive.py` reescito (27 verificações)** — o teste
+  FALHA se encontrar `detached: true` ou `.unref()` (verificado no código sem
+  comentários), se o `readline.createInterface` não existir, se o SIGINT não
+  estiver mapeado para o encerramento, se a morte casada/alarme desaparecerem
+  ou se o watchdog de restart voltar.
+- **AGENTS.md** (regras 1, 2, 4b, 5 e REGRA ZERO TERMINAL) reescritas para o
+  modelo morte casada.
+- Testado ponta a ponta: run → terminal PRESO (Node vivo) + API 200 + versão
+  0.1.62 + espelho `[daemon]` ao vivo; `taskkill /F` no Node → **Python morreu
+  junto** (vigia do pai); matar o Python → `[ERRO FATAL] O servidor Python
+  morreu.` + últimas linhas + launcher encerra junto; `stop` limpa tudo.
+  Testes 27/27 e 5/5.
+- Observação honesta (fora do escopo deste hotfix): o `app.log` registrou
+  `sqlite3.OperationalError: database is locked` em `app/api/dashboard.py:35` —
+  contenção de concorrência do SQLite que merece investigação própria.
+- Bump: `0.1.62` (`package.json`, `scripts/cli.mjs`, `app/main.py` + canonical).
+
 ## 0.1.61 — 2026-11-26
 
 - **BUG REAL CORRIGIDO — o watchdog NUNCA reergueu o daemon (ReferenceError
